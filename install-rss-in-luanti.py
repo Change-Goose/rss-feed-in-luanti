@@ -139,7 +139,7 @@ def create_desktop_shortcut():
     elif sys.platform.startswith("win"):
         desktop_dir = Path.home() / "Desktop"
         desktop_dir.mkdir(parents=True, exist_ok=True)
-        lnk_path = desktop_dir / "RSS-Feed_in_Luanti Manager.lnk"
+        lnk_path = desktop_dir / "RSS-Feed in Luanti.lnk"
         ps_script = (
             f'$ws = New-Object -ComObject WScript.Shell; '
             f'$sc = $ws.CreateShortcut("{lnk_path}"); '
