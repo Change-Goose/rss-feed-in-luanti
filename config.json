@@ -1,0 +1,4 @@
+{
+    "max_message_length": 250,
+    "scan_interval_minutes": 5
+}
