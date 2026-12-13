@@ -115,8 +115,8 @@ def create_desktop_shortcut():
         desktop_entry = (
             "[Desktop Entry]\n"
             "Type=Application\n"
-            "Name=RSS-Feed_in_Luanti Manager\n"
-            "Comment=Manage RSS feeds and world settings for RSS-Feed_in_Luanti\n"
+            "Name=RSS-Feed in Luanti Manager\n"
+            "Comment=Manage RSS feeds and world settings for RSS Feed in Luanti\n"
             f'Exec="{python_exe}" "{ui_script}"\n'
             f'Path={BASE_DIR}\n'
             + (f"Icon={icon_png}\n" if icon_png.exists() else "Icon=applications-internet\n")
