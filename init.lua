@@ -1,142 +1,202 @@
--- RSS-Feed in Luanti: Mod-folder storage with world-aware chat delivery
+-- RSS-Feed in Luanti: Reads world feed subscriptions and plain-text feed files from modpath/Feeds
 local modpath = minetest.get_modpath(minetest.get_current_modname())
 local worldpath = minetest.get_worldpath()
 
-local main_script = modpath .. "/main.py"
-local venv_python_unix = modpath .. "/.venv/bin/python"
-local venv_python_win = modpath .. "/.venv/Scripts/python.exe"
+local feeds_dir = modpath .. "/Feeds"
+local sub_file = worldpath .. "/rss_subscribed_feeds.json"
+local state_file = worldpath .. "/rss_chat_state.json"
 
-local config_file = modpath .. "/config.json"
-local feed_file = modpath .. "/feed.json"
-local queue_file = modpath .. "/queue.json"
-local scanner_log = modpath .. "/scanner.log"
+local WELCOME_MESSAGE = "Thanks that you test the Mod RSS in Luanti!Please give a review on ContentDB and execute the install skript,if you do not alredy have!\n-The Dev"
 
 local check_timer = 0
 local CHECK_INTERVAL = 5
+local welcome_sent = false
 
-local function file_exists(path)
+local function read_json_file(path, fallback)
     local f = io.open(path, "r")
+    if not f then
+        return fallback
+    end
+    local raw = f:read("*a")
+    f:close()
+    if not raw or raw == "" then
+        return fallback
+    end
+    local ok, decoded = pcall(minetest.parse_json, raw)
+    if ok and type(decoded) == "table" then
+        return decoded
+    end
+    return fallback
+end
+
+local function write_json_file(path, data)
+    local f = io.open(path, "w")
+    if not f then
+        return
+    end
+    f:write(minetest.write_json(data) .. "\n")
+    f:close()
+end
+
+-- Simple deterministic 16-hex-char fallback key if needed
+local function fallback_key(str)
+    local h1 = 2166136261
+    for i = 1, #str do
+        h1 = (h1 * 16777619 + string.byte(str, i)) % 4294967296
+    end
+    return string.format("%016x", h1)
+end
+
+-- Compute SHA-1 hex digest in pure Lua to match Python's hashlib.sha1(source.encode()).hexdigest()[:16]
+local function sha1_hex16(msg)
+    local function rol(x, n)
+        x = x % 4294967296
+        return ((x * (2 ^ n)) % 4294967296) + math.floor(x / (2 ^ (32 - n)))
+    end
+
+    local bytes = {string.byte(msg, 1, #msg)}
+    local bit_len = #bytes * 8
+    bytes[#bytes + 1] = 0x80
+    while (#bytes % 64) ~= 56 do
+        bytes[#bytes + 1] = 0x00
+    end
+
+    local high = math.floor(bit_len / 4294967296)
+    local low = bit_len % 4294967296
+    for i = 3, 0, -1 do
+        bytes[#bytes + 1] = math.floor(high / (2 ^ (i * 8))) % 256
+    end
+    for i = 3, 0, -1 do
+        bytes[#bytes + 1] = math.floor(low / (2 ^ (i * 8))) % 256
+    end
+
+    local h0, h1, h2, h3, h4 = 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0
+
+    for chunk = 1, #bytes, 64 do
+        local w = {}
+        for i = 0, 15 do
+            local idx = chunk + i * 4
+            w[i] = bytes[idx] * 16777216 + bytes[idx + 1] * 65536 + bytes[idx + 2] * 256 + bytes[idx + 3]
+        end
+        for i = 16, 79 do
+            local val = w[i - 3]
+            for _, k in ipairs({i - 8, i - 14, i - 16}) do
+                local a, b = val, w[k]
+                local xor_res = 0
+                for bit = 0, 31 do
+                    local p = 2 ^ bit
+                    local ba = math.floor(a / p) % 2
+                    local bb = math.floor(b / p) % 2
+                    if ba ~= bb then
+                        xor_res = xor_res + p
+                    end
+                end
+                val = xor_res
+            end
+            w[i] = rol(val, 1)
+        end
+
+        local a, b, c, d, e = h0, h1, h2, h3, h4
+        for i = 0, 79 do
+            local f, k
+            if i < 20 then
+                f = d + (b % 4294967296)
+                k = 0x5A827999
+            elseif i < 40 then
+                f = b
+                k = 0x6ED9EBA1
+            elseif i < 60 then
+                f = b
+                k = 0x8F1BBCDC
+            else
+                f = b
+                k = 0xCA62C1D6
+            end
+            local temp = (rol(a, 5) + f + e + k + w[i]) % 4294967296
+            e = d
+            d = c
+            c = rol(b, 30)
+            b = a
+            a = temp
+        end
+
+        h0 = (h0 + a) % 4294967296
+        h1 = (h1 + b) % 4294967296
+        h2 = (h2 + c) % 4294967296
+        h3 = (h3 + d) % 4294967296
+        h4 = (h4 + e) % 4294967296
+    end
+
+    local digest = string.format("%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4)
+    return digest:sub(1, 16)
+end
+
+local function ensure_world_subscription_file()
+    local f = io.open(sub_file, "r")
     if f then
         f:close()
-        return true
-    end
-    return false
-end
-
-local function write_file_if_missing(path, content)
-    if not file_exists(path) then
-        local out = io.open(path, "w")
-        if out then
-            out:write(content)
-            out:close()
-        end
-    end
-end
-
-local function ensure_mod_files()
-    write_file_if_missing(
-        config_file,
-        '{\n    "max_message_length": 200,\n    "scan_interval_minutes": 1\n}\n'
-    )
-    write_file_if_missing(feed_file, "[]\n")
-    write_file_if_missing(queue_file, "[]\n")
-end
-
-local function get_python_executable()
-    if file_exists(venv_python_win) then
-        return '"' .. venv_python_win .. '"'
-    end
-    if file_exists(venv_python_unix) then
-        return '"' .. venv_python_unix .. '"'
-    end
-    return "python3"
-end
-
-local function start_background_scanner()
-    local ie = minetest.request_insecure_environment()
-    if not ie or not ie.os or not ie.os.execute then
-        minetest.log(
-            "warning",
-            "[RSS-Feed in Luanti] Insecure environment not granted. Add 'rss_feed_in_luanti' to secure.trusted_mods."
-        )
-        return
-    end
-
-    local python_bin = get_python_executable()
-    local cmd
-    if package.config:sub(1, 1) == "\\" then
-        cmd = string.format(
-            'start "" /B %s -u "%s" --mod-dir "%s" --world "%s" > "%s" 2>&1',
-            python_bin,
-            main_script,
-            modpath,
-            worldpath,
-            scanner_log
-        )
     else
-        cmd = string.format(
-            '%s -u "%s" --mod-dir "%s" --world "%s" > "%s" 2>&1 &',
-            python_bin,
-            main_script,
-            modpath,
-            worldpath,
-            scanner_log
-        )
-    end
-
-    ie.os.execute(cmd)
-    minetest.log("action", "[RSS-Feed in Luanti] Started scanner from mod folder for world: " .. worldpath)
-end
-
-local function process_rss_queue()
-    local file = io.open(queue_file, "r")
-    if not file then
-        return
-    end
-
-    local content = file:read("*a")
-    file:close()
-
-    if not content or content == "" or content == "[]" then
-        return
-    end
-
-    local messages = minetest.parse_json(content)
-    if type(messages) == "table" and #messages > 0 then
-        local remaining = {}
-        local changed = false
-
-        for _, msg in ipairs(messages) do
-            -- Deliver if target_world is empty or matches the active worldpath
-            if not msg.target_world or msg.target_world == "" or msg.target_world == worldpath then
-                local header = string.format("[%s] (%s)", msg.feed_name or "RSS Feed", msg.url or "")
-                local body = msg.content or ""
-                minetest.chat_send_all(minetest.colorize("#00FFFF", header) .. "\n" .. body)
-                changed = true
-            else
-                table.insert(remaining, msg)
-            end
-        end
-
-        if changed then
-            local out_file = io.open(queue_file, "w")
-            if out_file then
-                out_file:write(minetest.write_json(remaining) .. "\n")
-                out_file:close()
-            end
-        end
+        write_json_file(sub_file, {})
     end
 end
 
-ensure_mod_files()
-start_background_scanner()
+local function post_new_feed_lines()
+    local subscribed = read_json_file(sub_file, {})
+    if type(subscribed) ~= "table" or #subscribed == 0 then
+        return
+    end
+
+    local state = read_json_file(state_file, {})
+    local state_changed = false
+
+    for _, feed_url in ipairs(subscribed) do
+        if type(feed_url) == "string" and feed_url ~= "" then
+            local ok_key, key = pcall(sha1_hex16, feed_url)
+            if not ok_key or not key or #key ~= 16 then
+                key = fallback_key(feed_url)
+            end
+
+            local txt_path = feeds_dir .. "/" .. key .. ".txt"
+            local tf = io.open(txt_path, "r")
+            if tf then
+                local content = tf:read("*a") or ""
+                tf:close()
+
+                local lines = {}
+                for line in content:gmatch("[^\r\n]+") do
+                    table.insert(lines, line)
+                end
+
+                local last_sent = tonumber(state[key]) or 0
+                if #lines > last_sent then
+                    for i = last_sent + 1, #lines do
+                        minetest.chat_send_all(minetest.colorize("#00FFFF", lines[i]))
+                    end
+                    state[key] = #lines
+                    state_changed = true
+                end
+            end
+        end
+    end
+
+    if state_changed then
+        write_json_file(state_file, state)
+    end
+end
+
+ensure_world_subscription_file()
+
+minetest.register_on_joinplayer(function()
+    if not welcome_sent then
+        welcome_sent = true
+        minetest.chat_send_all(minetest.colorize("#FFD700", WELCOME_MESSAGE))
+    end
+end)
 
 minetest.register_globalstep(function(dtime)
     check_timer = check_timer + dtime
     if check_timer >= CHECK_INTERVAL then
         check_timer = 0
-        process_rss_queue()
+        post_new_feed_lines()
     end
 end)
-
-minetest.log("action", "[RSS-Feed in Luanti] Initialized in mod folder: " .. modpath)
