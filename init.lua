@@ -1,4 +1,4 @@
--- RSS-Feed in Luanti: Reads world feed subscriptions and plain-text feed files from modpath/Feeds
+-- RSS-Feed in Luanti: Reads world subscriptions and plain-text feed files from modpath/Feeds
 local modpath = minetest.get_modpath(minetest.get_current_modname())
 local worldpath = minetest.get_worldpath()
 
@@ -12,6 +12,23 @@ local check_timer = 0
 local CHECK_INTERVAL = 5
 local welcome_sent = false
 
+local function trim(s)
+    return (s:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function make_feed_filename(source)
+    -- Match Python's make_feed_filename(source) so both sides use the exact same .txt file
+    local cleaned = trim(source):gsub("^[Hh][Tt][Tt][Pp][Ss]?://", "")
+    local slug = cleaned:gsub("[^A-Za-z0-9._-]+", "_"):gsub("^_+", ""):gsub("_+$", "")
+    if slug == "" then
+        slug = "feed"
+    end
+    if slug:sub(-4) == ".txt" then
+        return slug
+    end
+    return slug .. ".txt"
+end
+
 local function read_json_file(path, fallback)
     local f = io.open(path, "r")
     if not f then
@@ -19,7 +36,7 @@ local function read_json_file(path, fallback)
     end
     local raw = f:read("*a")
     f:close()
-    if not raw or raw == "" then
+    if not raw or trim(raw) == "" then
         return fallback
     end
     local ok, decoded = pcall(minetest.parse_json, raw)
@@ -38,99 +55,6 @@ local function write_json_file(path, data)
     f:close()
 end
 
--- Simple deterministic 16-hex-char fallback key if needed
-local function fallback_key(str)
-    local h1 = 2166136261
-    for i = 1, #str do
-        h1 = (h1 * 16777619 + string.byte(str, i)) % 4294967296
-    end
-    return string.format("%016x", h1)
-end
-
--- Compute SHA-1 hex digest in pure Lua to match Python's hashlib.sha1(source.encode()).hexdigest()[:16]
-local function sha1_hex16(msg)
-    local function rol(x, n)
-        x = x % 4294967296
-        return ((x * (2 ^ n)) % 4294967296) + math.floor(x / (2 ^ (32 - n)))
-    end
-
-    local bytes = {string.byte(msg, 1, #msg)}
-    local bit_len = #bytes * 8
-    bytes[#bytes + 1] = 0x80
-    while (#bytes % 64) ~= 56 do
-        bytes[#bytes + 1] = 0x00
-    end
-
-    local high = math.floor(bit_len / 4294967296)
-    local low = bit_len % 4294967296
-    for i = 3, 0, -1 do
-        bytes[#bytes + 1] = math.floor(high / (2 ^ (i * 8))) % 256
-    end
-    for i = 3, 0, -1 do
-        bytes[#bytes + 1] = math.floor(low / (2 ^ (i * 8))) % 256
-    end
-
-    local h0, h1, h2, h3, h4 = 0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0
-
-    for chunk = 1, #bytes, 64 do
-        local w = {}
-        for i = 0, 15 do
-            local idx = chunk + i * 4
-            w[i] = bytes[idx] * 16777216 + bytes[idx + 1] * 65536 + bytes[idx + 2] * 256 + bytes[idx + 3]
-        end
-        for i = 16, 79 do
-            local val = w[i - 3]
-            for _, k in ipairs({i - 8, i - 14, i - 16}) do
-                local a, b = val, w[k]
-                local xor_res = 0
-                for bit = 0, 31 do
-                    local p = 2 ^ bit
-                    local ba = math.floor(a / p) % 2
-                    local bb = math.floor(b / p) % 2
-                    if ba ~= bb then
-                        xor_res = xor_res + p
-                    end
-                end
-                val = xor_res
-            end
-            w[i] = rol(val, 1)
-        end
-
-        local a, b, c, d, e = h0, h1, h2, h3, h4
-        for i = 0, 79 do
-            local f, k
-            if i < 20 then
-                f = d + (b % 4294967296)
-                k = 0x5A827999
-            elseif i < 40 then
-                f = b
-                k = 0x6ED9EBA1
-            elseif i < 60 then
-                f = b
-                k = 0x8F1BBCDC
-            else
-                f = b
-                k = 0xCA62C1D6
-            end
-            local temp = (rol(a, 5) + f + e + k + w[i]) % 4294967296
-            e = d
-            d = c
-            c = rol(b, 30)
-            b = a
-            a = temp
-        end
-
-        h0 = (h0 + a) % 4294967296
-        h1 = (h1 + b) % 4294967296
-        h2 = (h2 + c) % 4294967296
-        h3 = (h3 + d) % 4294967296
-        h4 = (h4 + e) % 4294967296
-    end
-
-    local digest = string.format("%08x%08x%08x%08x%08x", h0, h1, h2, h3, h4)
-    return digest:sub(1, 16)
-end
-
 local function ensure_world_subscription_file()
     local f = io.open(sub_file, "r")
     if f then
@@ -146,17 +70,14 @@ local function post_new_feed_lines()
         return
     end
 
+    -- Track how many lines per feed filename have already been displayed in chat
     local state = read_json_file(state_file, {})
     local state_changed = false
 
     for _, feed_url in ipairs(subscribed) do
-        if type(feed_url) == "string" and feed_url ~= "" then
-            local ok_key, key = pcall(sha1_hex16, feed_url)
-            if not ok_key or not key or #key ~= 16 then
-                key = fallback_key(feed_url)
-            end
-
-            local txt_path = feeds_dir .. "/" .. key .. ".txt"
+        if type(feed_url) == "string" and trim(feed_url) ~= "" then
+            local filename = make_feed_filename(feed_url)
+            local txt_path = feeds_dir .. "/" .. filename
             local tf = io.open(txt_path, "r")
             if tf then
                 local content = tf:read("*a") or ""
@@ -164,15 +85,22 @@ local function post_new_feed_lines()
 
                 local lines = {}
                 for line in content:gmatch("[^\r\n]+") do
-                    table.insert(lines, line)
+                    if trim(line) ~= "" then
+                        table.insert(lines, line)
+                    end
                 end
 
-                local last_sent = tonumber(state[key]) or 0
+                local last_sent = tonumber(state[filename]) or 0
+                if last_sent > #lines then
+                    -- Handle file truncation or recreation cleanly
+                    last_sent = 0
+                end
+
                 if #lines > last_sent then
                     for i = last_sent + 1, #lines do
                         minetest.chat_send_all(minetest.colorize("#00FFFF", lines[i]))
                     end
-                    state[key] = #lines
+                    state[filename] = #lines
                     state_changed = true
                 end
             end
