@@ -1,5 +1,4 @@
 import argparse
-import hashlib
 import html
 import json
 import os
@@ -22,8 +21,8 @@ BASE_DIR = Path(__file__).resolve().parent
 
 
 def parse_args():
-    """Parse CLI arguments for the RSS background worker."""
-    parser = argparse.ArgumentParser(description="RSS-Feed in Luanti plain-text RSS worker")
+    """Parse command-line options for the RSS background scanner."""
+    parser = argparse.ArgumentParser(description="RSS-Feed in Luanti plain-text RSS scanner")
     parser.add_argument(
         "--mod-dir",
         default=str(BASE_DIR),
@@ -32,9 +31,15 @@ def parse_args():
     return parser.parse_args()
 
 
-def feed_key(source: str) -> str:
-    """Create a deterministic safe filename key for a feed source."""
-    return hashlib.sha1(source.strip().encode("utf-8")).hexdigest()[:16]
+def make_feed_filename(source: str) -> str:
+    """Create a readable, deterministic .txt filename from a feed URL or file path."""
+    cleaned = re.sub(r"^https?://", "", source.strip(), flags=re.IGNORECASE)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip("_")
+    if not slug:
+        slug = "feed"
+    if slug.endswith(".txt"):
+        return slug
+    return f"{slug}.txt"
 
 
 def to_plain_text(raw_value: str) -> str:
@@ -42,15 +47,10 @@ def to_plain_text(raw_value: str) -> str:
     if not raw_value:
         return ""
     text = str(raw_value)
-    # Remove script/style blocks completely
     text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.DOTALL | re.IGNORECASE)
-    # Remove HTML tags
     text = re.sub(r"<[^>]+>", " ", text)
-    # Decode HTML entities
     text = html.unescape(text)
-    # Strip basic markdown formatting symbols (*, _, `, #, [, ])
     text = re.sub(r"[*_`#\[\]]+", " ", text)
-    # Strip control characters and normalize whitespace
     text = re.sub(r"[\r\n\t]+", " ", text)
     return " ".join(text.split())
 
@@ -95,8 +95,7 @@ def save_seen(seen_path: Path, seen: list):
 
 
 def append_plain_message(txt_path: Path, feed_title: str, source_url: str, message_body: str):
-    """Append a single plain-text message block to Feeds/<key>.txt."""
-    # Single-line record format so Lua can parse each message cleanly
+    """Append a single plain-text message line to Feeds/<slug>.txt."""
     safe_title = to_plain_text(feed_title) or "RSS Feed"
     safe_url = to_plain_text(source_url)
     safe_body = to_plain_text(message_body)
@@ -139,7 +138,7 @@ def release_lock(lock_path: Path):
 
 
 def scan_once(mod_dir: Path):
-    """Scan all general feeds from config.json and write plain text messages to Feeds/<key>.txt."""
+    """Scan all feeds from config.json and write plain-text entries to Feeds/<slug>.txt."""
     feeds_dir = mod_dir / "Feeds"
     feeds_dir.mkdir(parents=True, exist_ok=True)
     config_path = mod_dir / "config.json"
@@ -160,8 +159,7 @@ def scan_once(mod_dir: Path):
         if not source:
             continue
 
-        key = feed_key(source)
-        txt_path = feeds_dir / f"{key}.txt"
+        txt_path = feeds_dir / make_feed_filename(source)
         txt_path.touch(exist_ok=True)
 
         parsed = feedparser.parse(source)
