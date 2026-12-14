@@ -6,10 +6,10 @@ ensure_packages({
 })
 
 from datetime import datetime
-import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -26,9 +26,15 @@ CONFIG_PATH = BASE_DIR / "config.json"
 FEEDS_DIR = BASE_DIR / "Feeds"
 
 
-def feed_key(source: str) -> str:
-    """Generate the same deterministic key used by main.py and init.lua."""
-    return hashlib.sha1(source.strip().encode("utf-8")).hexdigest()[:16]
+def make_feed_filename(source: str) -> str:
+    """Create the exact same readable .txt filename used by main.py and init.lua."""
+    cleaned = re.sub(r"^https?://", "", source.strip(), flags=re.IGNORECASE)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", cleaned).strip("_")
+    if not slug:
+        slug = "feed"
+    if slug.endswith(".txt"):
+        return slug
+    return f"{slug}.txt"
 
 
 def find_worlds():
@@ -90,7 +96,6 @@ class RSSFeedUI:
         return w / "rss_subscribed_feeds.json"
 
     def build_ui(self):
-        # General RSS feeds (stored in mod config.json without world binding)
         add_frame = ttk.LabelFrame(self.root, text="General RSS Feeds (Mod config.json)", padding=10)
         add_frame.pack(fill="x", padx=10, pady=(8, 4))
 
@@ -133,7 +138,6 @@ class RSSFeedUI:
         ttk.Button(action_row, text="Subscribe Selected to World", command=self.subscribe_selected).pack(side="left")
         ttk.Button(action_row, text="Delete Selected Feed", command=self.delete_feed).pack(side="right")
 
-        # World subscription list stored inside the selected world folder
         world_frame = ttk.LabelFrame(self.root, text="World Feed Subscription List", padding=10)
         world_frame.pack(fill="x", padx=10, pady=4)
 
@@ -151,7 +155,6 @@ class RSSFeedUI:
         self.sub_listbox = tk.Listbox(world_frame, height=4)
         self.sub_listbox.pack(fill="x", pady=(6, 0))
 
-        # Python scanner settings
         cfg_frame = ttk.LabelFrame(self.root, text="Scanner Settings (config.json)", padding=10)
         cfg_frame.pack(fill="x", padx=10, pady=(4, 10))
 
@@ -204,7 +207,7 @@ class RSSFeedUI:
             "source": source,
             "added_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         })
-        (FEEDS_DIR / f"{feed_key(source)}.txt").touch(exist_ok=True)
+        (FEEDS_DIR / make_feed_filename(source)).touch(exist_ok=True)
         self.save_json(CONFIG_PATH, self.config)
         self.source_var.set("")
         self.refresh_feeds_tree()
@@ -219,7 +222,7 @@ class RSSFeedUI:
         for item_id in selected:
             src = self.tree.item(item_id, "values")[0]
             feeds = [f for f in feeds if f.get("source") != src]
-            txt_file = FEEDS_DIR / f"{feed_key(src)}.txt"
+            txt_file = FEEDS_DIR / make_feed_filename(src)
             if txt_file.exists():
                 try:
                     txt_file.unlink()
@@ -238,7 +241,9 @@ class RSSFeedUI:
                 self.tree.insert("", "end", values=(item.get("source", ""), item.get("added_at", "")))
 
     def load_world_subscriptions(self):
-        subs = self.load_json(self.world_sub_path(), [])
+        subs = self.load_json(self.world_sub_path(), {})
+        if not isinstance(subs, list):
+            subs = []
         self.sub_listbox.delete(0, tk.END)
         for s in subs:
             if isinstance(s, str):
@@ -252,6 +257,8 @@ class RSSFeedUI:
 
         sub_path = self.world_sub_path()
         subs = self.load_json(sub_path, [])
+        if not isinstance(subs, list):
+            subs = []
         for item_id in selected:
             src = self.tree.item(item_id, "values")[0]
             if src not in subs:
@@ -268,6 +275,8 @@ class RSSFeedUI:
 
         sub_path = self.world_sub_path()
         subs = self.load_json(sub_path, [])
+        if not isinstance(subs, list):
+            subs = []
         to_remove = {self.sub_listbox.get(i) for i in idxs}
         subs = [s for s in subs if s not in to_remove]
         self.save_json(sub_path, subs)
